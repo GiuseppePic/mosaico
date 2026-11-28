@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="it">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="Mosaico">
+<meta name="theme-color" content="#111111">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icon-180.png">
+<title>Mosaico</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; -webkit-user-select: none; user-select: none; }
+  html, body { margin: 0; height: 100%; background: #111; color: #eee;
+    font: 16px -apple-system, system-ui, sans-serif; overflow: hidden; overscroll-behavior: none; }
+  body { display: flex; flex-direction: column;
+    padding: env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left); }
+  header, footer { display: flex; gap: 8px; align-items: center; padding: 8px 10px; }
+  header { justify-content: space-between; }
+  button, label.btn { background: #2a2a2a; color: #eee; border: 0; border-radius: 10px;
+    padding: 10px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+  button:disabled { opacity: .35; }
+  button.primary { background: #0a84ff; color: #fff; }
+  #stage { flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
+    min-height: 0; touch-action: none; overflow: hidden; }
+  #wrap { position: relative; transform-origin: 0 0; }
+  #view, #ui { display: block; }
+  #ui { position: absolute; inset: 0; width: 100%; height: 100%; }
+  #empty { color: #888; text-align: center; padding: 24px; }
+  footer { flex-direction: column; align-items: stretch; gap: 8px; }
+  .row { display: flex; gap: 8px; align-items: center; }
+  .row input[type=range] { flex: 1; }
+  .seg { display: grid; grid-template-columns: repeat(4, 1fr); background: #2a2a2a; border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { padding: 8px 4px; font-size: 14px; background: transparent; }
+  .seg button.on { background: #0a84ff; color: #fff; }
+  .hint { font-size: 13px; color: #888; text-align: center; min-height: 2.4em; }
+  .val { width: 2.5em; text-align: right; }
+  input[type=file], [hidden] { display: none !important; }
+</style>
+</head>
+<body>
+<header>
+  <label class="btn" for="file">Apri foto</label>
+  <input id="file" type="file" accept="image/*">
+  <div class="row">
+    <button id="undo" disabled>Annulla</button>
+    <button id="del" disabled>Elimina</button>
+  </div>
+  <button id="save" class="primary" disabled>Salva</button>
+</header>
+<div id="stage">
+  <div id="empty">Apri una foto, scegli una forma in basso e disegnala sulla zona da pixelare.</div>
+  <div id="wrap" hidden><canvas id="view"></canvas><canvas id="ui"></canvas></div>
+</div>
+<footer>
+  <div class="seg" id="modes">
+    <button data-m="ellipse" class="on">Ovale</button>
+    <button data-m="rect">Rettangolo</button>
+    <button data-m="poly">Poligono</button>
+    <button data-m="brush">Pennello</button>
+  </div>
+  <div class="row">
+    <span>Quadretti</span>
+    <input id="cols" type="range" min="10" max="80" step="1" value="34">
+    <span id="colsv" class="val">34</span>
+  </div>
+  <div class="row" id="brushRow" hidden>
+    <span>Pennello</span>
+    <input id="bsize" type="range" min="1" max="20" step="1" value="6">
+    <span id="bsizev" class="val">6</span>
+  </div>
+  <div class="hint" id="hint"></div>
+</footer>
+
+<script>
+'use strict';
+// Algoritmo ricavato dal confronto con Simple Mosaic (foto 1600x1200, 28/11/2026):
+// - griglia unica su tutta la foto, quadretti larghi W/34 (34 colonne), ancorata in basso a sinistra;
+// - colore del quadretto = media di TUTTI i pixel del quadretto intero (anche fuori dalla forma);
+// - forma con bordo netto; la dimensione dei quadretti non dipende dalla forma.
+const MAX_PIXELS = 16_000_000;   // limite canvas di Safari iOS
+const S = Math.SQRT1_2;
+const $ = id => document.getElementById(id);
+const view = $('view'), ui = $('ui'), vctx = view.getContext('2d'), uctx = ui.getContext('2d');
+const mask = document.createElement('canvas'), mctx = mask.getContext('2d', { willReadFrequently: true });
+let W = 0, H = 0, src = null, out = null, fileName = 'foto';
+let shapes = [], history = [], sel = -1, cols = 34, mode = 'ellipse', brushPct = 6;
+let meanCache = new Map();
+
+const HINTS = {
+  ellipse: 'Trascina per creare l\'ovale · tocca per selezionare · trascina per spostare · maniglia blu per ridimensionare',
+  rect: 'Trascina per creare il rettangolo · tocca per selezionare · trascina per spostare · maniglia blu per ridimensionare',
+  poly: 'Trascina per creare il poligono, poi sposta i 4 punti blu sugli angoli della zona · due dita per ingrandire',
+  brush: 'Passa il dito sulla zona da pixelare · tocca un tratto per selezionarlo · due dita per ingrandire',
+};
+function setHint() { $('hint').textContent = HINTS[mode]; }
+setHint();
+
+$('modes').onclick = e => {
+  const m = e.target.dataset.m; if (!m) return;
+  mode = m; for (const b of $('modes').children) b.classList.toggle('on', b.dataset.m === m);
+  $('brushRow').hidden = m !== 'brush'; setHint();
+};
+
+$('file').addEventListener('change', async e => {
+  const f = e.target.files[0]; if (!f) return;
+  fileName = f.name.replace(/\.[^.]+$/, '');
+  let bmp;
+  try { bmp = await createImageBitmap(f, { imageOrientation: 'from-image' }); }
+  catch { bmp = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = URL.createObjectURL(f); }); }
+  let w = bmp.width, h = bmp.height, k = 1;
+  if (w * h > MAX_PIXELS) { k = Math.sqrt(MAX_PIXELS / (w * h)); w = Math.floor(w * k); h = Math.floor(h * k); }
+  W = w; H = h;
+  view.width = ui.width = mask.width = W; view.height = ui.height = mask.height = H;
+  vctx.drawImage(bmp, 0, 0, W, H);
+  src = vctx.getImageData(0, 0, W, H);
+  out = new ImageData(new Uint8ClampedArray(src.data), W, H);
+  shapes = []; history = []; sel = -1; meanCache.clear();
+  $('empty').hidden = true; $('wrap').hidden = false;
+  if (k < 1) $('hint').textContent = `Foto ridotta a ${W}×${H} per i limiti di Safari.`;
+  lastBox = null; fitView(); render(true); e.target.value = '';
+});
+
+let zoom = { z: 1, tx: 0, ty: 0 };
+function applyZoom() { $('wrap').style.transform = `translate(${zoom.tx}px,${zoom.ty}px) scale(${zoom.z})`; }
+function fitView() {
+  const st = $('stage').getBoundingClientRect();
+  const s = Math.min(st.width / W, st.height / H);
+  for (const c of [view, ui]) { c.style.width = (W * s) + 'px'; c.style.height = (H * s) + 'px'; }
+  zoom = { z: 1, tx: 0, ty: 0 }; applyZoom();
+}
+addEventListener('resize', () => W && fitView());
+
+// --- forme -----------------------------------------------------------------
+// {t:'ellipse'|'rect', cx, cy, rx, ry} | {t:'poly', pts:[[x,y]×4]} | {t:'brush', pts:[[x,y]…], w}
+function pathOf(s) {
+  const p = new Path2D();
+  if (s.t === 'ellipse') p.ellipse(s.cx, s.cy, s.rx, s.ry, 0, 0, Math.PI * 2);
+  else if (s.t === 'rect') p.rect(s.cx - s.rx, s.cy - s.ry, 2 * s.rx, 2 * s.ry);
+  else {
+    p.moveTo(...s.pts[0]);
+    if (s.t === 'brush' && s.pts.length === 1) p.lineTo(s.pts[0][0] + .01, s.pts[0][1]);
+    for (const q of s.pts.slice(1)) p.lineTo(...q);
+    if (s.t === 'poly') p.closePath();
+  }
+  return p;
+}
+function paint(ctx, s) {
+  if (s.t === 'brush') { ctx.lineWidth = s.w; ctx.lineCap = ctx.lineJoin = 'round'; ctx.stroke(pathOf(s)); }
+  else ctx.fill(pathOf(s));
+}
+function hit(s, x, y) {
+  if (s.t === 'brush') { uctx.lineWidth = s.w; uctx.lineCap = uctx.lineJoin = 'round'; return uctx.isPointInStroke(pathOf(s), x, y); }
+  return uctx.isPointInPath(pathOf(s), x, y);
+}
+function handles(s) {
+  if (s.t === 'ellipse') return [[s.cx + s.rx * S, s.cy + s.ry * S, 'size']];
+  if (s.t === 'rect') return [[s.cx + s.rx, s.cy + s.ry, 'size']];
+  if (s.t === 'poly') return s.pts.map((p, i) => [p[0], p[1], i]);
+  return [];
+}
+function translated(o, dx, dy) {
+  const s = structuredClone(o);
+  if (s.pts) s.pts = s.pts.map(([x, y]) => [x + dx, y + dy]); else { s.cx += dx; s.cy += dy; }
+  return s;
+}
+
+// --- mosaico ---------------------------------------------------------------
+function blockSize() { return W / cols; }
+function blockMean(bx, by) {            // by contato dal basso
+  const key = bx + ',' + by;
+  let m = meanCache.get(key); if (m) return m;
+  const b = blockSize(), d = src.data;
+  // stessi pixel che render() assegna al quadretto: bx = floor(x/b), by = floor((H-1-y)/b)
+  const x0 = Math.ceil(bx * b), x1 = Math.min(W, Math.ceil((bx + 1) * b));
+  const y0 = Math.max(0, Math.floor(H - 1 - (by + 1) * b) + 1), y1 = Math.min(H, Math.floor(H - 1 - by * b) + 1);
+  let r = 0, g = 0, bl = 0, n = 0;
+  for (let y = y0; y < y1; y++) { let i = (y * W + x0) * 4;
+    for (let x = x0; x < x1; x++, i += 4) { r += d[i]; g += d[i + 1]; bl += d[i + 2]; n++; } }
+  m = n ? [r / n, g / n, bl / n] : [0, 0, 0];
+  meanCache.set(key, m); return m;
+}
+let lastBox = null;   // zona modificata al render precedente
+function shapesBox() {
+  if (!shapes.length) return null;
+  let x0 = W, y0 = H, x1 = 0, y1 = 0;
+  for (const s of shapes) {
+    let a, b, c, d;
+    if (s.pts) { const xs = s.pts.map(p => p[0]), ys = s.pts.map(p => p[1]), e = s.t === 'brush' ? s.w / 2 : 0;
+      a = Math.min(...xs) - e; b = Math.min(...ys) - e; c = Math.max(...xs) + e; d = Math.max(...ys) + e; }
+    else { a = s.cx - s.rx; b = s.cy - s.ry; c = s.cx + s.rx; d = s.cy + s.ry; }
+    x0 = Math.min(x0, a); y0 = Math.min(y0, b); x1 = Math.max(x1, c); y1 = Math.max(y1, d);
+  }
+  x0 = Math.max(0, Math.floor(x0) - 2); y0 = Math.max(0, Math.floor(y0) - 2);
+  x1 = Math.min(W, Math.ceil(x1) + 2); y1 = Math.min(H, Math.ceil(y1) + 2);
+  return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
+}
+function render(full) {
+  const box = shapesBox();
+  // ricalcola solo l'unione tra la zona precedente e quella attuale
+  let dirty = full || !lastBox ? [0, 0, W, H] : box ? [Math.min(box[0], lastBox[0]), Math.min(box[1], lastBox[1]),
+    Math.max(box[2], lastBox[2]), Math.max(box[3], lastBox[3])] : lastBox;
+  if (!full && !lastBox && !box) dirty = null;
+  lastBox = box;
+  if (dirty) {
+    const [dx0, dy0, dx1, dy1] = dirty, o = out.data, s0 = src.data;
+    for (let y = dy0; y < dy1; y++) o.set(s0.subarray((y * W + dx0) * 4, (y * W + dx1) * 4), (y * W + dx0) * 4);
+    if (box) {
+      const [x0, y0, x1, y1] = box;
+      mctx.clearRect(x0, y0, x1 - x0, y1 - y0); mctx.fillStyle = mctx.strokeStyle = '#fff';
+      for (const s of shapes) paint(mctx, s);
+      const bw = x1 - x0, md = mctx.getImageData(x0, y0, bw, y1 - y0).data, b = blockSize();
+      mctx.clearRect(x0, y0, bw, y1 - y0);
+      for (let y = y0; y < y1; y++) {
+        const by = Math.floor((H - 1 - y) / b); let j = ((y - y0) * bw) * 4 + 3;
+        for (let x = x0; x < x1; x++, j += 4) {
+          if (md[j] < 128) continue;            // bordo netto
+          const m = blockMean(Math.floor(x / b), by), i = (y * W + x) * 4;
+          o[i] = m[0]; o[i + 1] = m[1]; o[i + 2] = m[2];
+        }
+      }
+    }
+    vctx.putImageData(out, 0, 0, dx0, dy0, dx1 - dx0, dy1 - dy0);
+  }
+  drawUI();
+  $('save').disabled = !W; $('undo').disabled = !history.length; $('del').disabled = sel < 0;
+}
+
+// --- interfaccia -----------------------------------------------------------
+function screenScale() { return W / ui.getBoundingClientRect().width; }   // pixel immagine per pixel schermo
+function drawUI() {
+  uctx.clearRect(0, 0, W, H);
+  const k = screenScale(), lw = 2 * k;
+  shapes.forEach((s, i) => {
+    const on = i === sel;
+    if (s.t === 'brush') {
+      if (!on) return;
+      uctx.globalAlpha = .3; uctx.strokeStyle = '#0a84ff'; paint(uctx, s); uctx.globalAlpha = 1; return;
+    }
+    uctx.lineWidth = lw; uctx.setLineDash(on ? [] : [lw * 3, lw * 3]);
+    uctx.strokeStyle = on ? '#0a84ff' : 'rgba(255,255,255,.7)'; uctx.stroke(pathOf(s));
+    if (on) for (const [hx, hy] of handles(s)) {
+      uctx.beginPath(); uctx.arc(hx, hy, 9 * k, 0, Math.PI * 2);
+      uctx.fillStyle = '#0a84ff'; uctx.fill(); uctx.lineWidth = 2 * k; uctx.setLineDash([]); uctx.strokeStyle = '#fff'; uctx.stroke();
+    }
+  });
+}
+function toImg(e) { const r = ui.getBoundingClientRect();
+  return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; }
+function snapshot() { history.push(JSON.stringify(shapes)); if (history.length > 60) history.shift(); }
+
+const stage = $('stage'), pointers = new Map();
+let drag = null, pinch = null;
+
+// coordinate rispetto all'origine non trasformata di #wrap (rect = origine + traslazione)
+function stagePt(cx, cy) { const r = $('wrap').getBoundingClientRect();
+  return [cx - (r.left - zoom.tx), cy - (r.top - zoom.ty)]; }
+function startPinch() {
+  if (drag) { shapes = JSON.parse(history.pop()); drag = null; sel = -1; render(); }   // annulla il gesto a un dito
+  const [a, b] = [...pointers.values()];
+  const mid = stagePt((a.x + b.x) / 2, (a.y + b.y) / 2);
+  pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y), z0: zoom.z,
+    local: [(mid[0] - zoom.tx) / zoom.z, (mid[1] - zoom.ty) / zoom.z] };
+}
+
+stage.addEventListener('pointerdown', e => {
+  if (!W) return;
+  try { stage.setPointerCapture(e.pointerId); } catch {}
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pointers.size === 2) { startPinch(); return; }
+  if (pointers.size > 2 || pinch) return;
+  const [x, y] = toImg(e), tol = 28 * screenScale();
+  if (sel >= 0) for (const [hx, hy, h] of handles(shapes[sel]))
+    if (Math.hypot(x - hx, y - hy) < tol) { snapshot(); drag = { mode: 'handle', h }; return; }
+  // col pennello si continua a dipingere sopra le forme: si sposta solo quella già selezionata
+  for (let i = shapes.length - 1; i >= 0; i--) if ((mode !== 'brush' || i === sel) && hit(shapes[i], x, y)) {
+    sel = i; snapshot(); drag = { mode: 'move', x, y, orig: structuredClone(shapes[i]), moved: false }; render(); return;
+  }
+  snapshot();
+  if (mode === 'brush') shapes.push({ t: 'brush', pts: [[x, y]], w: brushPct / 100 * W });
+  else if (mode === 'poly') shapes.push({ t: 'poly', pts: [[x, y], [x, y], [x, y], [x, y]] });
+  else shapes.push({ t: mode, cx: x, cy: y, rx: 0, ry: 0 });
+  sel = shapes.length - 1; drag = { mode: 'new', x, y }; render();
+});
+
+stage.addEventListener('pointermove', e => {
+  if (!pointers.has(e.pointerId)) return;
+  pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
+  if (pinch) {
+    if (pointers.size < 2) return;
+    const [a, b] = [...pointers.values()];
+    const mid = stagePt((a.x + b.x) / 2, (a.y + b.y) / 2);
+    zoom.z = Math.min(10, Math.max(1, pinch.z0 * Math.hypot(a.x - b.x, a.y - b.y) / pinch.d0));
+    zoom.tx = mid[0] - pinch.local[0] * zoom.z; zoom.ty = mid[1] - pinch.local[1] * zoom.z;
+    applyZoom(); drawUI(); return;
+  }
+  if (!drag) return;
+  const [x, y] = toImg(e), s = shapes[sel];
+  if (drag.mode === 'new') {
+    if (s.t === 'brush') { const l = s.pts[s.pts.length - 1];
+      if (Math.hypot(x - l[0], y - l[1]) > s.w / 8) s.pts.push([x, y]); }
+    else if (s.t === 'poly') { const [ax, ay] = [drag.x, drag.y]; s.pts = [[ax, ay], [x, ay], [x, y], [ax, y]]; }
+    else { s.cx = (x + drag.x) / 2; s.cy = (y + drag.y) / 2; s.rx = Math.abs(x - drag.x) / 2; s.ry = Math.abs(y - drag.y) / 2; }
+  } else if (drag.mode === 'move') {
+    shapes[sel] = translated(drag.orig, x - drag.x, y - drag.y); drag.moved = true;
+  } else if (typeof drag.h === 'number') {
+    s.pts[drag.h] = [x, y];
+  } else {
+    const k = s.t === 'ellipse' ? S : 1;
+    s.rx = Math.max(8, Math.abs(x - s.cx) / k); s.ry = Math.max(8, Math.abs(y - s.cy) / k);
+  }
+  render();
+});
+
+function endPointer(e) {
+  pointers.delete(e.pointerId);
+  if (pinch) {
+    if (pointers.size === 0) {
+      pinch = null;
+      if (zoom.z < 1.05) { zoom = { z: 1, tx: 0, ty: 0 }; applyZoom(); drawUI(); }
+    }
+    return;
+  }
+  if (!drag) return;
+  if (drag.mode === 'new') {
+    const s = shapes[sel], k = screenScale();
+    const small = s.t === 'brush' ? false
+      : s.pts ? Math.hypot(s.pts[2][0] - s.pts[0][0], s.pts[2][1] - s.pts[0][1]) < 15 * k
+      : s.rx < 8 * k || s.ry < 8 * k;
+    if (small) { shapes.pop(); history.pop(); sel = -1; }
+  }
+  if (drag.mode === 'move' && !drag.moved) history.pop();
+  drag = null; render();
+}
+stage.addEventListener('pointerup', endPointer); stage.addEventListener('pointercancel', endPointer);
+
+$('undo').onclick = () => { if (!history.length) return; shapes = JSON.parse(history.pop()); sel = -1; render(); };
+$('del').onclick = () => { if (sel < 0) return; snapshot(); shapes.splice(sel, 1); sel = -1; render(); };
+$('cols').oninput = e => { cols = +e.target.value; $('colsv').textContent = cols; meanCache.clear(); if (W) render(); };
+$('bsize').oninput = e => { brushPct = +e.target.value; $('bsizev').textContent = brushPct;
+  if (sel >= 0 && shapes[sel].t === 'brush') { shapes[sel].w = brushPct / 100 * W; render(); } };
+
+// --- salvataggio -----------------------------------------------------------
+$('save').onclick = async () => {
+  const c = document.createElement('canvas'); c.width = W; c.height = H;
+  c.getContext('2d').putImageData(out, 0, 0);
+  const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.95));
+  const file = new File([blob], fileName + '_mosaico.jpg', { type: 'image/jpeg' });
+  if (navigator.canShare && navigator.canShare({ files: [file] })) {
+    try { await navigator.share({ files: [file] }); return; } catch (err) { if (err.name === 'AbortError') return; }
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+};
+
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+</script>
+</body>
+</html>
