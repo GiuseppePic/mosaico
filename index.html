@@ -44,13 +44,16 @@
   .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .tools button { padding: 9px 6px; font-size: 15px; -webkit-touch-callout: none; touch-action: none; }
   #orig.held { background: #ff9f0a; color: #111; }
+  .start { display: flex; flex-direction: column; gap: 14px; align-items: stretch; width: min(320px, 80vw); margin: 0 auto 22px; }
+  .btn.big { display: block; padding: 18px; font-size: 20px; text-align: center; color: #fff; background: #2c2c2e; }
   @media (pointer: fine) { footer { max-width: 760px; width: 100%; align-self: center; } }
 </style>
 </head>
 <body>
 <header>
-  <label class="btn" for="file">Apri foto</label>
+  <label class="btn" for="file">Apri</label>
   <input id="file" type="file" accept="image/*,video/*" multiple>
+  <input id="fileVideo" type="file" accept="video/*">
   <div class="row">
     <button id="undo" disabled>Annulla</button>
     <button id="del" disabled>Elimina</button>
@@ -58,7 +61,13 @@
   <button id="save" class="primary" disabled>Salva</button>
 </header>
 <div id="stage">
-  <div id="empty">Apri una o più foto, oppure un video, poi copri le zone da nascondere con «Trova volti» o disegnando una forma.</div>
+  <div id="empty">
+    <div class="start">
+      <label class="btn big" for="file">🖼️ Apri foto</label>
+      <label class="btn big" for="fileVideo">🎬 Apri video</label>
+    </div>
+    Poi copri le zone da nascondere con «Trova volti» o disegnando una forma.
+  </div>
   <div id="wrap" hidden><canvas id="view"></canvas><canvas id="ui"></canvas></div>
 </div>
 <footer>
@@ -138,6 +147,12 @@ $('file').addEventListener('change', async e => {
   }
   queue = files; qi = 0; done = [];
   await loadPhoto(queue[0]);
+});
+$('fileVideo').addEventListener('change', async e => {
+  const f = e.target.files[0]; e.target.value = '';
+  if (!f) return;
+  try { (await import('./video.js')).openVideo(f); }
+  catch (err) { console.error(err); $('hint').textContent = 'Sezione video non disponibile: serve la connessione la prima volta.'; }
 });
 async function loadPhoto(f) {
   fileName = f.name.replace(/\.[^.]+$/, '');
