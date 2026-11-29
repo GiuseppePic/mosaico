@@ -21,7 +21,7 @@
   header, footer { display: flex; gap: 8px; align-items: center; padding: 8px 10px; }
   header { justify-content: space-between; }
   button, label.btn { background: #2a2a2a; color: #eee; border: 0; border-radius: 10px;
-    padding: 10px 14px; font: inherit; font-weight: 600; cursor: pointer; }
+    padding: 10px 14px; font: inherit; font-weight: 600; cursor: pointer; white-space: nowrap; }
   button:disabled { opacity: .35; }
   button.primary { background: #0a84ff; color: #fff; }
   #stage { flex: 1; position: relative; display: flex; align-items: center; justify-content: center;
@@ -29,25 +29,28 @@
   #wrap { position: relative; transform-origin: 0 0; }
   #view, #ui { display: block; }
   #ui { position: absolute; inset: 0; width: 100%; height: 100%; }
-  #empty { color: #888; text-align: center; padding: 24px; }
-  footer { flex-direction: column; align-items: stretch; gap: 8px; }
+  #empty { color: #888; text-align: center; padding: 24px; line-height: 1.5; }
+  footer { flex-direction: column; align-items: stretch; gap: 7px; }
   .row { display: flex; gap: 8px; align-items: center; }
   .row input[type=range] { flex: 1; }
-  .seg { display: grid; grid-template-columns: repeat(4, 1fr); background: #2a2a2a; border-radius: 10px; padding: 3px; gap: 3px; }
-  .seg button { padding: 8px 4px; font-size: 14px; background: transparent; }
+  .seg { display: grid; grid-auto-flow: column; grid-auto-columns: 1fr; background: #2a2a2a; border-radius: 10px; padding: 3px; gap: 3px; }
+  .seg button { padding: 7px 4px; font-size: 14px; background: transparent; }
   .seg button.on { background: #0a84ff; color: #fff; }
+  #effects button.on { background: #5e5ce6; }
   .hint { font-size: 13px; color: #888; text-align: center; min-height: 2.4em; }
   .val { width: 2.5em; text-align: right; }
+  .lbl { width: 5.6em; }
   input[type=file], [hidden] { display: none !important; }
   .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
   .tools button { padding: 9px 6px; font-size: 15px; -webkit-touch-callout: none; touch-action: none; }
   #orig.held { background: #ff9f0a; color: #111; }
+  @media (pointer: fine) { footer { max-width: 760px; width: 100%; align-self: center; } }
 </style>
 </head>
 <body>
 <header>
   <label class="btn" for="file">Apri foto</label>
-  <input id="file" type="file" accept="image/*">
+  <input id="file" type="file" accept="image/*" multiple>
   <div class="row">
     <button id="undo" disabled>Annulla</button>
     <button id="del" disabled>Elimina</button>
@@ -55,7 +58,7 @@
   <button id="save" class="primary" disabled>Salva</button>
 </header>
 <div id="stage">
-  <div id="empty">Apri una foto, scegli una forma in basso e disegnala sulla zona da pixelare.</div>
+  <div id="empty">Apri una o più foto, poi copri le zone da nascondere con «Trova volti» o disegnando una forma.</div>
   <div id="wrap" hidden><canvas id="view"></canvas><canvas id="ui"></canvas></div>
 </div>
 <footer>
@@ -69,13 +72,18 @@
     <button data-m="poly">Poligono</button>
     <button data-m="brush">Pennello</button>
   </div>
-  <div class="row">
-    <span>Quadretti</span>
-    <input id="cols" type="range" min="10" max="80" step="1" value="34">
-    <span id="colsv" class="val">34</span>
+  <div class="seg" id="effects">
+    <button data-e="mosaic" class="on">Mosaico</button>
+    <button data-e="blur">Sfocatura</button>
+    <button data-e="black">Nero</button>
+  </div>
+  <div class="row" id="amountRow">
+    <span class="lbl" id="amountL">Quadretti</span>
+    <input id="amount" type="range" min="10" max="80" step="1" value="34">
+    <span id="amountV" class="val">34</span>
   </div>
   <div class="row" id="brushRow" hidden>
-    <span>Pennello</span>
+    <span class="lbl">Pennello</span>
     <input id="bsize" type="range" min="1" max="20" step="1" value="6">
     <span id="bsizev" class="val">6</span>
   </div>
@@ -88,22 +96,27 @@
 // - griglia unica su tutta la foto, quadretti larghi W/34 (34 colonne), ancorata in basso a sinistra;
 // - colore del quadretto = media di TUTTI i pixel del quadretto intero (anche fuori dalla forma);
 // - forma con bordo netto; la dimensione dei quadretti non dipende dalla forma.
+// Ogni forma ha il suo effetto (mosaico, sfocatura, nero) e la sua intensità.
 const MAX_PIXELS = 16_000_000;   // limite canvas di Safari iOS
 const S = Math.SQRT1_2;
+const FINE = matchMedia('(pointer: fine)').matches;   // PC con mouse
 const $ = id => document.getElementById(id);
 const view = $('view'), ui = $('ui'), vctx = view.getContext('2d'), uctx = ui.getContext('2d');
 const mask = document.createElement('canvas'), mctx = mask.getContext('2d', { willReadFrequently: true });
+const srcCanvas = document.createElement('canvas');
 let W = 0, H = 0, src = null, out = null, fileName = 'foto';
-let shapes = [], history = [], sel = -1, cols = 34, mode = 'ellipse', brushPct = 6;
-let meanCache = new Map(), exifInfo = null;
+let shapes = [], history = [], sel = -1, mode = 'ellipse', brushPct = 6;
+let meanCache = new Map(), blurCache = null, exifInfo = null;
+const def = { eff: 'mosaic', cols: 34, blur: 8 };     // impostazioni per le forme nuove
+let queue = [], qi = 0, done = [];                    // più foto
 
 const HINTS = {
-  ellipse: 'Trascina per creare l\'ovale · tocca per selezionare · trascina per spostare · maniglia blu per ridimensionare',
-  rect: 'Trascina per creare il rettangolo · tocca per selezionare · trascina per spostare · maniglia blu per ridimensionare',
-  poly: 'Trascina per creare il poligono, poi sposta i 4 punti blu sugli angoli della zona · due dita per ingrandire',
-  brush: 'Passa il dito sulla zona da pixelare · tocca un tratto per selezionarlo · due dita per ingrandire',
+  ellipse: 'Trascina per creare l\'ovale · tocca per selezionarlo · maniglia blu: grandezza · maniglia bianca: rotazione',
+  rect: 'Trascina per creare il rettangolo · tocca per selezionarlo · maniglia blu: grandezza · maniglia bianca: rotazione',
+  poly: 'Trascina per creare il poligono · tocca un lato per aggiungere un punto · tieni premuto un punto per toglierlo',
+  brush: 'Passa il dito sulla zona da coprire · tocca un tratto per selezionarlo',
 };
-function setHint() { $('hint').textContent = HINTS[mode]; }
+function setHint() { $('hint').textContent = HINTS[mode] + (FINE ? ' · rotellina: zoom · tasto destro: sposta la foto' : ' · due dita: ingrandisci'); }
 setHint();
 
 $('modes').onclick = e => {
@@ -112,8 +125,14 @@ $('modes').onclick = e => {
   $('brushRow').hidden = m !== 'brush'; setHint();
 };
 
+// --- apertura (anche più foto) ------------------------------------------------------
 $('file').addEventListener('change', async e => {
-  const f = e.target.files[0]; if (!f) return;
+  const files = [...e.target.files]; e.target.value = '';
+  if (!files.length) return;
+  queue = files; qi = 0; done = [];
+  await loadPhoto(queue[0]);
+});
+async function loadPhoto(f) {
   fileName = f.name.replace(/\.[^.]+$/, '');
   exifInfo = await readExif(f);
   let bmp;
@@ -122,17 +141,24 @@ $('file').addEventListener('change', async e => {
   let w = bmp.width, h = bmp.height, k = 1;
   if (w * h > MAX_PIXELS) { k = Math.sqrt(MAX_PIXELS / (w * h)); w = Math.floor(w * k); h = Math.floor(h * k); }
   W = w; H = h;
-  view.width = ui.width = mask.width = W; view.height = ui.height = mask.height = H;
-  vctx.drawImage(bmp, 0, 0, W, H);
+  view.width = ui.width = mask.width = srcCanvas.width = W; view.height = ui.height = mask.height = srcCanvas.height = H;
+  srcCanvas.getContext('2d').drawImage(bmp, 0, 0, W, H);
+  vctx.drawImage(srcCanvas, 0, 0);
   src = vctx.getImageData(0, 0, W, H);
   out = new ImageData(new Uint8ClampedArray(src.data), W, H);
-  shapes = []; history = []; sel = -1; meanCache.clear();
+  shapes = []; history = []; sel = -1; meanCache.clear(); blurCache = null;
   $('empty').hidden = true; $('wrap').hidden = false;
   if (k < 1) $('hint').textContent = `Foto ridotta a ${W}×${H} per i limiti di Safari.`;
+  else if (queue.length > 1) $('hint').textContent = `Foto ${qi + 1} di ${queue.length}`;
   else setHint();
   $('faces').disabled = $('orig').disabled = false;
-  lastBox = null; fitView(); render(true); e.target.value = '';
-});
+  updateSaveLabel();
+  lastBox = null; fitView(); render(true);
+}
+function updateSaveLabel() {
+  const n = queue.length;
+  $('save').textContent = n > 1 ? (qi < n - 1 ? `Avanti ${qi + 1}/${n} ›` : `Salva tutte (${n})`) : 'Salva';
+}
 
 let zoom = { z: 1, tx: 0, ty: 0 };
 function applyZoom() { $('wrap').style.transform = `translate(${zoom.tx}px,${zoom.ty}px) scale(${zoom.z})`; }
@@ -145,11 +171,17 @@ function fitView() {
 addEventListener('resize', () => W && fitView());
 
 // --- forme -----------------------------------------------------------------
-// {t:'ellipse'|'rect', cx, cy, rx, ry} | {t:'poly', pts:[[x,y]×4]} | {t:'brush', pts:[[x,y]…], w}
+// {t:'ellipse'|'rect', cx, cy, rx, ry, rot} | {t:'poly', pts:[[x,y]…]} | {t:'brush', pts:[[x,y]…], w}
+// + per ogni forma: eff ('mosaic'|'blur'|'black'), cols, blur
+const rotP = (s, lx, ly) => { const c = Math.cos(s.rot || 0), n = Math.sin(s.rot || 0);
+  return [s.cx + lx * c - ly * n, s.cy + lx * n + ly * c]; };
+const toLocal = (s, x, y) => { const c = Math.cos(-(s.rot || 0)), n = Math.sin(-(s.rot || 0)), dx = x - s.cx, dy = y - s.cy;
+  return [dx * c - dy * n, dx * n + dy * c]; };
 function pathOf(s) {
   const p = new Path2D();
-  if (s.t === 'ellipse') p.ellipse(s.cx, s.cy, s.rx, s.ry, 0, 0, Math.PI * 2);
-  else if (s.t === 'rect') p.rect(s.cx - s.rx, s.cy - s.ry, 2 * s.rx, 2 * s.ry);
+  if (s.t === 'ellipse') p.ellipse(s.cx, s.cy, Math.max(s.rx, .01), Math.max(s.ry, .01), s.rot || 0, 0, Math.PI * 2);
+  else if (s.t === 'rect') { const c = [[-1, -1], [1, -1], [1, 1], [-1, 1]].map(([a, b]) => rotP(s, a * s.rx, b * s.ry));
+    p.moveTo(...c[0]); for (const q of c.slice(1)) p.lineTo(...q); p.closePath(); }
   else {
     p.moveTo(...s.pts[0]);
     if (s.t === 'brush' && s.pts.length === 1) p.lineTo(s.pts[0][0] + .01, s.pts[0][1]);
@@ -166,9 +198,12 @@ function hit(s, x, y) {
   if (s.t === 'brush') { uctx.lineWidth = s.w; uctx.lineCap = uctx.lineJoin = 'round'; return uctx.isPointInStroke(pathOf(s), x, y); }
   return uctx.isPointInPath(pathOf(s), x, y);
 }
-function handles(s) {
-  if (s.t === 'ellipse') return [[s.cx + s.rx * S, s.cy + s.ry * S, 'size']];
-  if (s.t === 'rect') return [[s.cx + s.rx, s.cy + s.ry, 'size']];
+function rotHandleDist() { return 34 * screenScale(); }
+function handles(s) {   // [x, y, tipo]: 'size', 'rot' oppure indice del vertice
+  if (s.t === 'ellipse' || s.t === 'rect') {
+    const k = s.t === 'ellipse' ? S : 1;
+    return [[...rotP(s, s.rx * k, s.ry * k), 'size'], [...rotP(s, 0, -s.ry - rotHandleDist()), 'rot']];
+  }
   if (s.t === 'poly') return s.pts.map((p, i) => [p[0], p[1], i]);
   return [];
 }
@@ -177,13 +212,27 @@ function translated(o, dx, dy) {
   if (s.pts) s.pts = s.pts.map(([x, y]) => [x + dx, y + dy]); else { s.cx += dx; s.cy += dy; }
   return s;
 }
+function shapeBox(s) {
+  let a, b, c, d;
+  if (s.pts) { const xs = s.pts.map(p => p[0]), ys = s.pts.map(p => p[1]), e = s.t === 'brush' ? s.w / 2 : 0;
+    a = Math.min(...xs) - e; b = Math.min(...ys) - e; c = Math.max(...xs) + e; d = Math.max(...ys) + e; }
+  else {
+    const co = Math.abs(Math.cos(s.rot || 0)), si = Math.abs(Math.sin(s.rot || 0));
+    const hx = s.t === 'ellipse' ? Math.hypot(s.rx * co, s.ry * si) : s.rx * co + s.ry * si;
+    const hy = s.t === 'ellipse' ? Math.hypot(s.rx * si, s.ry * co) : s.rx * si + s.ry * co;
+    a = s.cx - hx; b = s.cy - hy; c = s.cx + hx; d = s.cy + hy;
+  }
+  a = Math.max(0, Math.floor(a) - 2); b = Math.max(0, Math.floor(b) - 2);
+  c = Math.min(W, Math.ceil(c) + 2); d = Math.min(H, Math.ceil(d) + 2);
+  return c > a && d > b ? [a, b, c, d] : null;
+}
+function newShape(geom) { return { ...geom, eff: def.eff, cols: def.cols, blur: def.blur }; }
 
-// --- mosaico ---------------------------------------------------------------
-function blockSize() { return W / cols; }
-function blockMean(bx, by) {            // by contato dal basso
-  const key = bx + ',' + by;
+// --- effetti ---------------------------------------------------------------
+function blockMean(bx, by, cols) {            // by contato dal basso
+  const key = cols + ':' + bx + ',' + by;
   let m = meanCache.get(key); if (m) return m;
-  const b = blockSize(), d = src.data;
+  const b = W / cols, d = src.data;
   // stessi pixel che render() assegna al quadretto: bx = floor(x/b), by = floor((H-1-y)/b)
   const x0 = Math.ceil(bx * b), x1 = Math.min(W, Math.ceil((bx + 1) * b));
   const y0 = Math.max(0, Math.floor(H - 1 - (by + 1) * b) + 1), y1 = Math.min(H, Math.floor(H - 1 - by * b) + 1);
@@ -193,23 +242,45 @@ function blockMean(bx, by) {            // by contato dal basso
   m = n ? [r / n, g / n, bl / n] : [0, 0, 0];
   meanCache.set(key, m); return m;
 }
-let lastBox = null;   // zona modificata al render precedente
-function shapesBox() {
-  if (!shapes.length) return null;
-  let x0 = W, y0 = H, x1 = 0, y1 = 0;
-  for (const s of shapes) {
-    let a, b, c, d;
-    if (s.pts) { const xs = s.pts.map(p => p[0]), ys = s.pts.map(p => p[1]), e = s.t === 'brush' ? s.w / 2 : 0;
-      a = Math.min(...xs) - e; b = Math.min(...ys) - e; c = Math.max(...xs) + e; d = Math.max(...ys) + e; }
-    else { a = s.cx - s.rx; b = s.cy - s.ry; c = s.cx + s.rx; d = s.cy + s.ry; }
-    x0 = Math.min(x0, a); y0 = Math.min(y0, b); x1 = Math.max(x1, c); y1 = Math.max(y1, d);
+// Sfocatura: raggio proporzionale alla foto; calcolata su una copia ridotta (è morbida, i dettagli non servono)
+// con tre passate di media mobile (≈ gaussiana), poi riportata a piena risoluzione.
+function blurRadius(v) { return v * Math.max(W, H) / 400; }
+function boxBlur(d, w, h, r) {
+  const t = new Uint8ClampedArray(d.length);
+  for (const [a, b, len, lines, stride, lstride] of [[d, t, w, h, 4, w * 4], [t, d, h, w, w * 4, 4]]) {
+    for (let l = 0; l < lines; l++) {
+      const base = l * lstride;
+      for (let ch = 0; ch < 3; ch++) {
+        let sum = 0;
+        for (let i = -r; i <= r; i++) sum += a[base + Math.min(len - 1, Math.max(0, i)) * stride + ch];
+        for (let i = 0; i < len; i++) {
+          b[base + i * stride + ch] = sum / (2 * r + 1);
+          sum += a[base + Math.min(len - 1, i + r + 1) * stride + ch] - a[base + Math.max(0, i - r) * stride + ch];
+        }
+      }
+    }
   }
-  x0 = Math.max(0, Math.floor(x0) - 2); y0 = Math.max(0, Math.floor(y0) - 2);
-  x1 = Math.min(W, Math.ceil(x1) + 2); y1 = Math.min(H, Math.ceil(y1) + 2);
-  return x1 > x0 && y1 > y0 ? [x0, y0, x1, y1] : null;
 }
+function getBlur(v) {
+  if (blurCache?.v === v) return blurCache.data;
+  const r = blurRadius(v), k = Math.max(1, r / 4);
+  const sw = Math.max(1, Math.round(W / k)), sh = Math.max(1, Math.round(H / k));
+  const c1 = document.createElement('canvas'); c1.width = sw; c1.height = sh;
+  const x1 = c1.getContext('2d'); x1.drawImage(srcCanvas, 0, 0, sw, sh);
+  const id = x1.getImageData(0, 0, sw, sh), rr = Math.max(1, Math.round(r / k / 1.7));
+  for (let p = 0; p < 3; p++) boxBlur(id.data, sw, sh, rr);
+  x1.putImageData(id, 0, 0);
+  const c2 = document.createElement('canvas'); c2.width = W; c2.height = H;
+  const x2 = c2.getContext('2d'); x2.imageSmoothingQuality = 'high'; x2.drawImage(c1, 0, 0, W, H);
+  blurCache = { v, data: x2.getImageData(0, 0, W, H).data };
+  return blurCache.data;
+}
+
+let lastBox = null;   // zona modificata al render precedente
 function render(full) {
-  const box = shapesBox();
+  const boxes = shapes.map(shapeBox);
+  let box = null;
+  for (const b of boxes) if (b) box = box ? [Math.min(box[0], b[0]), Math.min(box[1], b[1]), Math.max(box[2], b[2]), Math.max(box[3], b[3])] : b;
   // ricalcola solo l'unione tra la zona precedente e quella attuale
   let dirty = full || !lastBox ? [0, 0, W, H] : box ? [Math.min(box[0], lastBox[0]), Math.min(box[1], lastBox[1]),
     Math.max(box[2], lastBox[2]), Math.max(box[3], lastBox[3])] : lastBox;
@@ -218,26 +289,58 @@ function render(full) {
   if (dirty) {
     const [dx0, dy0, dx1, dy1] = dirty, o = out.data, s0 = src.data;
     for (let y = dy0; y < dy1; y++) o.set(s0.subarray((y * W + dx0) * 4, (y * W + dx1) * 4), (y * W + dx0) * 4);
-    if (box) {
-      const [x0, y0, x1, y1] = box;
-      mctx.clearRect(x0, y0, x1 - x0, y1 - y0); mctx.fillStyle = mctx.strokeStyle = '#fff';
-      for (const s of shapes) paint(mctx, s);
-      const bw = x1 - x0, md = mctx.getImageData(x0, y0, bw, y1 - y0).data, b = blockSize();
+    mctx.fillStyle = mctx.strokeStyle = '#fff';
+    shapes.forEach((s, n) => {          // in ordine: una forma successiva copre quelle precedenti
+      const bx = boxes[n]; if (!bx) return;
+      const [x0, y0, x1, y1] = bx, bw = x1 - x0;
+      mctx.clearRect(x0, y0, bw, y1 - y0); paint(mctx, s);
+      const md = mctx.getImageData(x0, y0, bw, y1 - y0).data;
       mctx.clearRect(x0, y0, bw, y1 - y0);
+      const eff = s.eff || 'mosaic', cols = s.cols || 34, b = W / cols, bd = eff === 'blur' ? getBlur(s.blur || 8) : null;
       for (let y = y0; y < y1; y++) {
-        const by = Math.floor((H - 1 - y) / b); let j = ((y - y0) * bw) * 4 + 3;
-        for (let x = x0; x < x1; x++, j += 4) {
+        const by = Math.floor((H - 1 - y) / b); let j = ((y - y0) * bw) * 4 + 3, i = (y * W + x0) * 4;
+        for (let x = x0; x < x1; x++, j += 4, i += 4) {
           if (md[j] < 128) continue;            // bordo netto
-          const m = blockMean(Math.floor(x / b), by), i = (y * W + x) * 4;
-          o[i] = m[0]; o[i + 1] = m[1]; o[i + 2] = m[2];
+          if (eff === 'mosaic') { const m = blockMean(Math.floor(x / b), by, cols); o[i] = m[0]; o[i + 1] = m[1]; o[i + 2] = m[2]; }
+          else if (eff === 'blur') { o[i] = bd[i]; o[i + 1] = bd[i + 1]; o[i + 2] = bd[i + 2]; }
+          else { o[i] = o[i + 1] = o[i + 2] = 0; }
         }
       }
-    }
+    });
     vctx.putImageData(out, 0, 0, dx0, dy0, dx1 - dx0, dy1 - dy0);
   }
-  drawUI();
+  drawUI(); syncControls();
   $('save').disabled = !W; $('undo').disabled = !history.length; $('del').disabled = sel < 0;
 }
+
+// --- pannello effetto e intensità: valgono per la forma selezionata, altrimenti per le nuove ---
+function target() { return sel >= 0 ? shapes[sel] : def; }
+function syncControls() {
+  const t = target(), eff = t.eff || 'mosaic';
+  for (const b of $('effects').children) b.classList.toggle('on', b.dataset.e === eff);
+  const a = $('amount');
+  $('amountRow').hidden = eff === 'black';
+  if (eff === 'mosaic') { a.min = 10; a.max = 80; a.value = t.cols || 34; $('amountL').textContent = 'Quadretti'; }
+  else if (eff === 'blur') { a.min = 1; a.max = 20; a.value = t.blur || 8; $('amountL').textContent = 'Sfocatura'; }
+  $('amountV').textContent = a.value;
+}
+$('effects').onclick = e => {
+  const v = e.target.dataset.e; if (!v) return;
+  if (sel >= 0) { if (shapes[sel].eff === v) return; snapshot(); shapes[sel].eff = v; }
+  def.eff = v;                      // anche le prossime forme useranno questo effetto
+  if (W) render(); else syncControls();
+};
+let sliding = false;
+$('amount').oninput = e => {
+  const v = +e.target.value, t = target();
+  if (sel >= 0 && !sliding) { snapshot(); sliding = true; }
+  if (t.eff === 'blur') t.blur = v; else t.cols = v;
+  if (t.eff === 'blur') def.blur = v; else def.cols = v;
+  $('amountV').textContent = v;
+  if (W && sel >= 0) render();
+};
+$('amount').onchange = () => { sliding = false; };
+syncControls();
 
 // --- interfaccia -----------------------------------------------------------
 function screenScale() { return W / ui.getBoundingClientRect().width; }   // pixel immagine per pixel schermo
@@ -252,51 +355,95 @@ function drawUI() {
     }
     uctx.lineWidth = lw; uctx.setLineDash(on ? [] : [lw * 3, lw * 3]);
     uctx.strokeStyle = on ? '#0a84ff' : 'rgba(255,255,255,.7)'; uctx.stroke(pathOf(s));
-    if (on) for (const [hx, hy] of handles(s)) {
+    if (!on) return;
+    uctx.setLineDash([]);
+    for (const [hx, hy, h] of handles(s)) {
+      if (h === 'rot') {   // asta e maniglia bianca per ruotare
+        const [tx, ty] = rotP(s, 0, -s.ry);
+        uctx.beginPath(); uctx.moveTo(tx, ty); uctx.lineTo(hx, hy); uctx.strokeStyle = '#fff'; uctx.lineWidth = 1.5 * k; uctx.stroke();
+      }
       uctx.beginPath(); uctx.arc(hx, hy, 9 * k, 0, Math.PI * 2);
-      uctx.fillStyle = '#0a84ff'; uctx.fill(); uctx.lineWidth = 2 * k; uctx.setLineDash([]); uctx.strokeStyle = '#fff'; uctx.stroke();
+      uctx.fillStyle = h === 'rot' ? '#fff' : '#0a84ff'; uctx.fill();
+      uctx.lineWidth = 2 * k; uctx.strokeStyle = h === 'rot' ? '#0a84ff' : '#fff'; uctx.stroke();
     }
   });
 }
 function toImg(e) { const r = ui.getBoundingClientRect();
   return [(e.clientX - r.left) * W / r.width, (e.clientY - r.top) * H / r.height]; }
 function snapshot() { history.push(JSON.stringify(shapes)); if (history.length > 60) history.shift(); }
+function segDist(px, py, [ax, ay], [bx, by]) {
+  const dx = bx - ax, dy = by - ay, l = dx * dx + dy * dy, t = l ? Math.max(0, Math.min(1, ((px - ax) * dx + (py - ay) * dy) / l)) : 0;
+  return [Math.hypot(px - ax - t * dx, py - ay - t * dy), ax + t * dx, ay + t * dy];
+}
 
 const stage = $('stage'), pointers = new Map();
-let drag = null, pinch = null;
+let drag = null, pinch = null, pan = null;
 
 // coordinate rispetto all'origine non trasformata di #wrap (rect = origine + traslazione)
 function stagePt(cx, cy) { const r = $('wrap').getBoundingClientRect();
   return [cx - (r.left - zoom.tx), cy - (r.top - zoom.ty)]; }
+function zoomAt(cx, cy, z) {
+  const p = stagePt(cx, cy), local = [(p[0] - zoom.tx) / zoom.z, (p[1] - zoom.ty) / zoom.z];
+  zoom.z = Math.min(10, Math.max(1, z));
+  if (zoom.z < 1.02) zoom = { z: 1, tx: 0, ty: 0 };
+  else { zoom.tx = p[0] - local[0] * zoom.z; zoom.ty = p[1] - local[1] * zoom.z; }
+  applyZoom(); drawUI();
+}
 function startPinch() {
-  if (drag) { shapes = JSON.parse(history.pop()); drag = null; sel = -1; render(); }   // annulla il gesto a un dito
+  if (drag) { clearTimeout(drag.lp); shapes = JSON.parse(history.pop()); drag = null; sel = -1; render(); }   // annulla il gesto a un dito
   const [a, b] = [...pointers.values()];
   const mid = stagePt((a.x + b.x) / 2, (a.y + b.y) / 2);
   pinch = { d0: Math.hypot(a.x - b.x, a.y - b.y), z0: zoom.z,
     local: [(mid[0] - zoom.tx) / zoom.z, (mid[1] - zoom.ty) / zoom.z] };
 }
 
+stage.addEventListener('contextmenu', e => e.preventDefault());
+stage.addEventListener('wheel', e => {                 // PC: rotellina = zoom attorno al puntatore
+  if (!W) return; e.preventDefault();
+  zoomAt(e.clientX, e.clientY, zoom.z * Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+}, { passive: false });
+
 stage.addEventListener('pointerdown', e => {
   if (!W) return;
   try { stage.setPointerCapture(e.pointerId); } catch {}
+  if (e.pointerType === 'mouse' && e.button !== 0) {   // PC: tasto destro o centrale = sposta la foto
+    pan = { x: e.clientX, y: e.clientY, tx: zoom.tx, ty: zoom.ty }; return;
+  }
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (pointers.size === 2) { startPinch(); return; }
   if (pointers.size > 2 || pinch) return;
   const [x, y] = toImg(e), tol = 28 * screenScale();
-  if (sel >= 0) for (const [hx, hy, h] of handles(shapes[sel]))
-    if (Math.hypot(x - hx, y - hy) < tol) { snapshot(); drag = { mode: 'handle', h }; return; }
+  if (sel >= 0) {
+    const s = shapes[sel];
+    for (const [hx, hy, h] of handles(s))
+      if (Math.hypot(x - hx, y - hy) < tol) {
+        snapshot(); drag = { mode: 'handle', h, sx: e.clientX, sy: e.clientY };
+        if (typeof h === 'number' && s.pts.length > 3)   // tieni premuto un vertice per toglierlo
+          drag.lp = setTimeout(() => {
+            if (!drag || drag.h !== h) return;
+            s.pts.splice(h, 1); drag = null; render(); $('hint').textContent = 'Punto tolto.';
+          }, 600);
+        return;
+      }
+    if (s.t === 'poly')                                    // tocca un lato: nuovo vertice
+      for (let i = 0; i < s.pts.length; i++) {
+        const [d, px, py] = segDist(x, y, s.pts[i], s.pts[(i + 1) % s.pts.length]);
+        if (d < tol * 0.7) { snapshot(); s.pts.splice(i + 1, 0, [px, py]); drag = { mode: 'handle', h: i + 1 }; render(); return; }
+      }
+  }
   // col pennello si continua a dipingere sopra le forme: si sposta solo quella già selezionata
   for (let i = shapes.length - 1; i >= 0; i--) if ((mode !== 'brush' || i === sel) && hit(shapes[i], x, y)) {
     sel = i; snapshot(); drag = { mode: 'move', x, y, orig: structuredClone(shapes[i]), moved: false }; render(); return;
   }
   snapshot();
-  if (mode === 'brush') shapes.push({ t: 'brush', pts: [[x, y]], w: brushPct / 100 * W });
-  else if (mode === 'poly') shapes.push({ t: 'poly', pts: [[x, y], [x, y], [x, y], [x, y]] });
-  else shapes.push({ t: mode, cx: x, cy: y, rx: 0, ry: 0 });
+  if (mode === 'brush') shapes.push(newShape({ t: 'brush', pts: [[x, y]], w: brushPct / 100 * W }));
+  else if (mode === 'poly') shapes.push(newShape({ t: 'poly', pts: [[x, y], [x, y], [x, y], [x, y]] }));
+  else shapes.push(newShape({ t: mode, cx: x, cy: y, rx: 0, ry: 0, rot: 0 }));
   sel = shapes.length - 1; drag = { mode: 'new', x, y }; render();
 });
 
 stage.addEventListener('pointermove', e => {
+  if (pan) { if (zoom.z > 1) { zoom.tx = pan.tx + e.clientX - pan.x; zoom.ty = pan.ty + e.clientY - pan.y; applyZoom(); } return; }
   if (!pointers.has(e.pointerId)) return;
   pointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
   if (pinch) {
@@ -308,6 +455,7 @@ stage.addEventListener('pointermove', e => {
     applyZoom(); drawUI(); return;
   }
   if (!drag) return;
+  if (drag.lp) { if (Math.hypot(e.clientX - drag.sx, e.clientY - drag.sy) < 6) return; clearTimeout(drag.lp); drag.lp = null; }
   const [x, y] = toImg(e), s = shapes[sel];
   if (drag.mode === 'new') {
     if (s.t === 'brush') { const l = s.pts[s.pts.length - 1];
@@ -318,14 +466,20 @@ stage.addEventListener('pointermove', e => {
     shapes[sel] = translated(drag.orig, x - drag.x, y - drag.y); drag.moved = true;
   } else if (typeof drag.h === 'number') {
     s.pts[drag.h] = [x, y];
+  } else if (drag.h === 'rot') {
+    let a = Math.atan2(y - s.cy, x - s.cx) + Math.PI / 2;
+    const q = Math.round(a / (Math.PI / 2)) * (Math.PI / 2);
+    if (Math.abs(a - q) < 0.05) a = q;                    // aggancio a 0°, 90°, 180°, 270°
+    s.rot = a;
   } else {
-    const k = s.t === 'ellipse' ? S : 1;
-    s.rx = Math.max(8, Math.abs(x - s.cx) / k); s.ry = Math.max(8, Math.abs(y - s.cy) / k);
+    const k = s.t === 'ellipse' ? S : 1, [lx, ly] = toLocal(s, x, y);
+    s.rx = Math.max(8, Math.abs(lx) / k); s.ry = Math.max(8, Math.abs(ly) / k);
   }
   render();
 });
 
 function endPointer(e) {
+  if (pan) { pan = null; return; }
   pointers.delete(e.pointerId);
   if (pinch) {
     if (pointers.size === 0) {
@@ -335,6 +489,7 @@ function endPointer(e) {
     return;
   }
   if (!drag) return;
+  clearTimeout(drag.lp);
   if (drag.mode === 'new') {
     const s = shapes[sel], k = screenScale();
     const small = s.t === 'brush' ? false
@@ -347,11 +502,17 @@ function endPointer(e) {
 }
 stage.addEventListener('pointerup', endPointer); stage.addEventListener('pointercancel', endPointer);
 
-$('undo').onclick = () => { if (!history.length) return; shapes = JSON.parse(history.pop()); sel = -1; render(); };
-$('del').onclick = () => { if (sel < 0) return; snapshot(); shapes.splice(sel, 1); sel = -1; render(); };
-$('cols').oninput = e => { cols = +e.target.value; $('colsv').textContent = cols; meanCache.clear(); if (W) render(); };
+function undo() { if (!history.length) return; shapes = JSON.parse(history.pop()); sel = -1; render(); }
+function delSel() { if (sel < 0) return; snapshot(); shapes.splice(sel, 1); sel = -1; render(); }
+$('undo').onclick = undo; $('del').onclick = delSel;
 $('bsize').oninput = e => { brushPct = +e.target.value; $('bsizev').textContent = brushPct;
   if (sel >= 0 && shapes[sel].t === 'brush') { shapes[sel].w = brushPct / 100 * W; render(); } };
+addEventListener('keydown', e => {                      // PC: scorciatoie
+  if (!W) return;
+  if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'z') { e.preventDefault(); undo(); }
+  else if (e.key === 'Delete' || e.key === 'Backspace') { e.preventDefault(); delSel(); }
+  else if (e.key === 'Escape') { sel = -1; render(); }
+});
 
 // --- confronto con l'originale ------------------------------------------------
 function showOrig(on) {
@@ -384,21 +545,19 @@ function getDetector() {
 const FACE_SCALES = [1, 0.6, 0.35, 0.22, 0.15];
 async function detectFaces(progress) {
   const det = await getDetector();
-  const full = document.createElement('canvas'); full.width = W; full.height = H;
-  full.getContext('2d').putImageData(src, 0, 0);
   const tile = document.createElement('canvas'), tctx = tile.getContext('2d', { willReadFrequently: true });
   const m = Math.min(W, H), found = [];
   const grids = FACE_SCALES.map(s => {
     const size = s === 1 ? Math.max(W, H) : m * s, step = size / 2, tw = Math.min(size, W), th = Math.min(size, H);
     return { step, tw, th, nx: Math.max(1, Math.ceil((W - tw) / step) + 1), ny: Math.max(1, Math.ceil((H - th) / step) + 1) };
   });
-  const total = grids.reduce((n, g) => n + g.nx * g.ny, 0); let done = 0;
+  const total = grids.reduce((n, g) => n + g.nx * g.ny, 0); let count = 0;
   for (const { step, tw, th, nx, ny } of grids) {
     const k = 256 / Math.max(tw, th);   // il modello lavora a 128 px: di più non serve
     tile.width = Math.round(tw * k); tile.height = Math.round(th * k);
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
       const x0 = Math.min(ix * step, W - tw), y0 = Math.min(iy * step, H - th);
-      tctx.drawImage(full, x0, y0, tw, th, 0, 0, tile.width, tile.height);
+      tctx.drawImage(srcCanvas, x0, y0, tw, th, 0, 0, tile.width, tile.height);
       for (const d of det.detect(tile).detections) {
         const b = d.boundingBox, s = d.categories[0]?.score ?? 0;
         const bx = x0 + b.originX / k, by = y0 + b.originY / k, bw = b.width / k, bh = b.height / k;
@@ -408,7 +567,7 @@ async function detectFaces(progress) {
             (bx + bw > x0 + tw - e && x0 + tw < W) || (by + bh > y0 + th - e && y0 + th < H)) continue;
         found.push({ x: bx, y: by, w: bw, h: bh, s });
       }
-      if (++done % 12 === 0) { progress?.(done / total); await new Promise(r => setTimeout(r)); }   // lascia respirare l'interfaccia
+      if (++count % 12 === 0) { progress?.(count / total); await new Promise(r => setTimeout(r)); }   // lascia respirare l'interfaccia
     }
   }
   // elimina i doppioni tra scale e riquadri
@@ -441,7 +600,7 @@ $('faces').onclick = async () => {
       ? hit(s, f.x + f.w / 2, f.y + f.h / 2)
       : s.cx > f.x && s.cx < f.x + f.w && s.cy > f.y - f.h * 0.3 && s.cy < f.y + f.h);
     const add = faces.filter(f => !covered(f))
-      .map(f => ({ t: 'ellipse', cx: f.x + f.w / 2, cy: f.y + f.h * 0.4, rx: f.w * 0.7, ry: f.h * 0.86 }));
+      .map(f => newShape({ t: 'ellipse', cx: f.x + f.w / 2, cy: f.y + f.h * 0.4, rx: f.w * 0.7, ry: f.h * 0.86, rot: 0 }));
     if (add.length) { snapshot(); shapes.push(...add); sel = -1; render(); }
     $('hint').textContent = !faces.length ? 'Nessun volto trovato: disegna le forme a mano.'
       : add.length ? `Aggiunti ${add.length} ovali. Controlla con «originale»: tocca un ovale di troppo ed Elimina, aggiungi a mano quelli mancanti.`
@@ -515,17 +674,37 @@ function exifSegment(info) {
 }
 
 // --- salvataggio -----------------------------------------------------------
-$('save').onclick = async () => {
+async function encodeCurrent() {
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   c.getContext('2d').putImageData(out, 0, 0);
   let blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.95));
   // il JPEG del canvas non ha metadati: si aggiunge solo la data originale (niente GPS)
   if (exifInfo) blob = new Blob([blob.slice(0, 2), exifSegment(exifInfo), blob.slice(2)], { type: 'image/jpeg' });
-  const file = new File([blob], fileName + '_mosaico.jpg', { type: 'image/jpeg' });
-  if (navigator.canShare && navigator.canShare({ files: [file] })) {
-    try { await navigator.share({ files: [file] }); return; } catch (err) { if (err.name === 'AbortError') return; }
+  return new File([blob], fileName + '_mosaico.jpg', { type: 'image/jpeg' });
+}
+function download(files) {
+  files.forEach((f, i) => setTimeout(() => {
+    const a = document.createElement('a'); a.href = URL.createObjectURL(f); a.download = f.name; a.click();
+  }, i * 400));
+}
+async function deliver(files) {
+  // sul telefono: menu Condividi («Salva immagine/i»); sul PC: download diretto
+  if (!FINE && navigator.canShare && navigator.canShare({ files })) {
+    try { await navigator.share({ files }); return; } catch (err) { if (err.name === 'AbortError') return; }
   }
-  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = file.name; a.click();
+  download(files);
+}
+$('save').onclick = async () => {
+  if (!W) return;
+  const btn = $('save'); btn.disabled = true;
+  try {
+    const file = await encodeCurrent();
+    if (queue.length > 1) {
+      done[qi] = file;
+      if (qi < queue.length - 1) { qi++; await loadPhoto(queue[qi]); return; }
+      await deliver(done.filter(Boolean));
+    } else await deliver([file]);
+  } finally { btn.disabled = false; }
 };
 
 if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
