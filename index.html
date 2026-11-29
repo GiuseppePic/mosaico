@@ -39,6 +39,9 @@
   .hint { font-size: 13px; color: #888; text-align: center; min-height: 2.4em; }
   .val { width: 2.5em; text-align: right; }
   input[type=file], [hidden] { display: none !important; }
+  .tools { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+  .tools button { padding: 9px 6px; font-size: 15px; -webkit-touch-callout: none; touch-action: none; }
+  #orig.held { background: #ff9f0a; color: #111; }
 </style>
 </head>
 <body>
@@ -56,6 +59,10 @@
   <div id="wrap" hidden><canvas id="view"></canvas><canvas id="ui"></canvas></div>
 </div>
 <footer>
+  <div class="tools">
+    <button id="faces" disabled>Trova volti</button>
+    <button id="orig" disabled>Tieni premuto: originale</button>
+  </div>
   <div class="seg" id="modes">
     <button data-m="ellipse" class="on">Ovale</button>
     <button data-m="rect">Rettangolo</button>
@@ -88,7 +95,7 @@ const view = $('view'), ui = $('ui'), vctx = view.getContext('2d'), uctx = ui.ge
 const mask = document.createElement('canvas'), mctx = mask.getContext('2d', { willReadFrequently: true });
 let W = 0, H = 0, src = null, out = null, fileName = 'foto';
 let shapes = [], history = [], sel = -1, cols = 34, mode = 'ellipse', brushPct = 6;
-let meanCache = new Map();
+let meanCache = new Map(), exifInfo = null;
 
 const HINTS = {
   ellipse: 'Trascina per creare l\'ovale · tocca per selezionare · trascina per spostare · maniglia blu per ridimensionare',
@@ -108,6 +115,7 @@ $('modes').onclick = e => {
 $('file').addEventListener('change', async e => {
   const f = e.target.files[0]; if (!f) return;
   fileName = f.name.replace(/\.[^.]+$/, '');
+  exifInfo = await readExif(f);
   let bmp;
   try { bmp = await createImageBitmap(f, { imageOrientation: 'from-image' }); }
   catch { bmp = await new Promise((ok, ko) => { const i = new Image(); i.onload = () => ok(i); i.onerror = ko; i.src = URL.createObjectURL(f); }); }
@@ -121,6 +129,8 @@ $('file').addEventListener('change', async e => {
   shapes = []; history = []; sel = -1; meanCache.clear();
   $('empty').hidden = true; $('wrap').hidden = false;
   if (k < 1) $('hint').textContent = `Foto ridotta a ${W}×${H} per i limiti di Safari.`;
+  else setHint();
+  $('faces').disabled = $('orig').disabled = false;
   lastBox = null; fitView(); render(true); e.target.value = '';
 });
 
@@ -343,11 +353,163 @@ $('cols').oninput = e => { cols = +e.target.value; $('colsv').textContent = cols
 $('bsize').oninput = e => { brushPct = +e.target.value; $('bsizev').textContent = brushPct;
   if (sel >= 0 && shapes[sel].t === 'brush') { shapes[sel].w = brushPct / 100 * W; render(); } };
 
+// --- confronto con l'originale ------------------------------------------------
+function showOrig(on) {
+  if (!W) return;
+  $('orig').classList.toggle('held', on);
+  if (on) { vctx.putImageData(src, 0, 0); uctx.clearRect(0, 0, W, H); }
+  else { vctx.putImageData(out, 0, 0); drawUI(); }
+}
+$('orig').addEventListener('pointerdown', e => { e.preventDefault(); showOrig(true); });
+for (const t of ['pointerup', 'pointercancel', 'pointerleave']) $('orig').addEventListener(t, () => showOrig(false));
+$('orig').addEventListener('contextmenu', e => e.preventDefault());
+
+// --- rilevamento volti (MediaPipe, eseguito sul dispositivo) ----------------------
+const MP = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@1.2.3';
+const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_detector/blaze_face_short_range/float16/1/blaze_face_short_range.tflite';
+let detectorP = null;
+function getDetector() {
+  return detectorP ||= (async () => {
+    const v = await import(MP + '/vision_bundle.mjs');
+    const fs = await v.FilesetResolver.forVisionTasks(MP + '/wasm');
+    return v.FaceDetector.createFromOptions(fs, {
+      baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
+      runningMode: 'IMAGE', minDetectionConfidence: 0.5 });
+  })().catch(err => { detectorP = null; throw err; });
+}
+// Il modello vede bene volti grandi rispetto al riquadro: si analizza la foto intera
+// e poi riquadri sovrapposti più piccoli, così si trovano anche i volti delle foto di gruppo.
+async function detectFaces() {
+  const det = await getDetector();
+  const full = document.createElement('canvas'); full.width = W; full.height = H;
+  full.getContext('2d').putImageData(src, 0, 0);
+  const tile = document.createElement('canvas'), tctx = tile.getContext('2d');
+  const m = Math.min(W, H), found = [];
+  for (const size of [Math.max(W, H), m * 0.6, m * 0.35]) {
+    const step = size / 2, tw = Math.min(size, W), th = Math.min(size, H);
+    const nx = Math.max(1, Math.ceil((W - tw) / step) + 1), ny = Math.max(1, Math.ceil((H - th) / step) + 1);
+    const k = Math.min(1, 640 / Math.max(tw, th));
+    tile.width = Math.round(tw * k); tile.height = Math.round(th * k);
+    for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
+      const x0 = Math.min(ix * step, W - tw), y0 = Math.min(iy * step, H - th);
+      tctx.drawImage(full, x0, y0, tw, th, 0, 0, tile.width, tile.height);
+      for (const d of det.detect(tile).detections) {
+        const b = d.boundingBox, s = d.categories[0]?.score ?? 0;
+        const bx = x0 + b.originX / k, by = y0 + b.originY / k, bw = b.width / k, bh = b.height / k;
+        // scarta i volti tagliati dal bordo del riquadro (li trova un altro riquadro)
+        const e = tw * 0.01;
+        if ((bx < x0 + e && x0 > 0) || (by < y0 + e && y0 > 0) ||
+            (bx + bw > x0 + tw - e && x0 + tw < W) || (by + bh > y0 + th - e && y0 + th < H)) continue;
+        found.push({ x: bx, y: by, w: bw, h: bh, s });
+      }
+      await new Promise(r => setTimeout(r));   // lascia respirare l'interfaccia
+    }
+  }
+  // elimina i doppioni tra scale e riquadri
+  found.sort((a, b) => b.s - a.s);
+  const keep = [];
+  for (const f of found) {
+    if (keep.some(g => {
+      const ix = Math.max(0, Math.min(f.x + f.w, g.x + g.w) - Math.max(f.x, g.x));
+      const iy = Math.max(0, Math.min(f.y + f.h, g.y + g.h) - Math.max(f.y, g.y));
+      return ix * iy / Math.min(f.w * f.h, g.w * g.h) > 0.4;
+    })) continue;
+    keep.push(f);
+  }
+  return keep;
+}
+$('faces').onclick = async () => {
+  if (!W) return;
+  const btn = $('faces'); btn.disabled = true;
+  $('hint').textContent = detectorP ? 'Cerco i volti…' : 'Preparo il riconoscimento volti (solo la prima volta)…';
+  try {
+    const faces = await detectFaces();
+    // l'ovale copre tutta la testa, non solo il riquadro del viso
+    const ovals = faces.map(f => ({ t: 'ellipse', cx: f.x + f.w / 2, cy: f.y + f.h * 0.4, rx: f.w * 0.7, ry: f.h * 0.86 }))
+      .sort((a, b) => b.rx * b.ry - a.rx * a.ry);
+    const add = [];
+    for (const el of ovals)   // scarta ciò che cade dentro una forma esistente o un ovale più grande (orecchie, mani…)
+      if (!shapes.some(s => hit(s, el.cx, el.cy)) &&
+          !add.some(g => ((el.cx - g.cx) / g.rx) ** 2 + ((el.cy - g.cy) / g.ry) ** 2 < 1)) add.push(el);
+    if (add.length) { snapshot(); shapes.push(...add); sel = -1; render(); }
+    $('hint').textContent = !faces.length ? 'Nessun volto trovato: disegna le forme a mano.'
+      : add.length ? `Aggiunti ${add.length} ovali. Controllali con «originale» e correggi quelli sbagliati.`
+      : 'I volti trovati sono già coperti.';
+  } catch (err) {
+    console.error(err);
+    $('hint').textContent = 'Riconoscimento non disponibile: serve la connessione la prima volta.';
+  }
+  btn.disabled = false;
+};
+
+// --- metadati: data originale sì, posizione GPS no ------------------------------
+async function readExif(file) {
+  try {
+    const dv = new DataView(await file.slice(0, 512 * 1024).arrayBuffer());
+    if (dv.getUint16(0) !== 0xFFD8) return null;
+    let p = 2;
+    while (p + 10 < dv.byteLength && dv.getUint8(p) === 0xFF) {
+      const mk = dv.getUint8(p + 1), len = dv.getUint16(p + 2);
+      if (mk === 0xE1 && dv.getUint32(p + 4) === 0x45786966) return parseTiff(dv, p + 10);
+      if (mk === 0xDA) break;
+      p += 2 + len;
+    }
+  } catch (err) { console.warn('EXIF', err); }
+  return null;
+}
+function parseTiff(dv, t) {
+  const le = dv.getUint16(t) === 0x4949, u16 = o => dv.getUint16(t + o, le), u32 = o => dv.getUint32(t + o, le);
+  const ascii = (cnt, at) => { const o = cnt <= 4 ? at : u32(at); let s = '';
+    for (let i = 0; i < cnt; i++) { const c = dv.getUint8(t + o + i); if (!c) break; s += String.fromCharCode(c); } return s.trim(); };
+  const ifd = off => { const n = u16(off), r = {};
+    for (let i = 0; i < n; i++) { const e = off + 2 + i * 12, tag = u16(e), type = u16(e + 2), cnt = u32(e + 4);
+      if (type === 2) r[tag] = ascii(cnt, e + 8); else if (type === 4) r[tag] = u32(e + 8); else if (type === 3) r[tag] = u16(e + 8); }
+    return r; };
+  const i0 = ifd(u32(4)), ex = i0[0x8769] ? ifd(i0[0x8769]) : {};
+  const info = { dto: ex[0x9003] || i0[0x0132] || '', dtd: ex[0x9004] || '', off: ex[0x9011] || ex[0x9010] || '',
+    make: i0[0x010F] || '', model: i0[0x0110] || '' };
+  return info.dto ? info : null;
+}
+function exifSegment(info) {
+  const A = s => { const a = Array.from(s, c => c.charCodeAt(0) & 0x7f); a.push(0); return a; };
+  const i0 = [], ex = [];
+  if (info.make) i0.push([0x010F, 'A', A(info.make)]);
+  if (info.model) i0.push([0x0110, 'A', A(info.model)]);
+  i0.push([0x0112, 'S', 1]);                       // orientamento già applicato ai pixel
+  i0.push([0x0132, 'A', A(info.dto)]);
+  i0.push([0x8769, 'L', 0]);
+  ex.push([0x9003, 'A', A(info.dto)], [0x9004, 'A', A(info.dtd || info.dto)]);
+  if (info.off) ex.push([0x9010, 'A', A(info.off)], [0x9011, 'A', A(info.off)], [0x9012, 'A', A(info.off)]);
+  const by = [], w16 = v => by.push(v >> 8 & 255, v & 255), w32 = v => by.push(v >>> 24 & 255, v >> 16 & 255, v >> 8 & 255, v & 255);
+  const size = e => 2 + 12 * e.length + 4 + e.reduce((s, [, t, v]) => s + (t === 'A' && v.length > 4 ? v.length + (v.length & 1) : 0), 0);
+  i0[i0.length - 1][2] = 8 + size(i0);
+  const write = (entries, off) => {
+    let data = off + 2 + 12 * entries.length + 4; const extra = [];
+    w16(entries.length);
+    for (const [tag, t, v] of entries) {
+      w16(tag);
+      if (t === 'A') { w16(2); w32(v.length);
+        if (v.length <= 4) for (let i = 0; i < 4; i++) by.push(v[i] || 0);
+        else { w32(data); extra.push(...v); if (v.length & 1) extra.push(0); data += v.length + (v.length & 1); } }
+      else if (t === 'S') { w16(3); w32(1); w16(v); w16(0); }
+      else { w16(4); w32(1); w32(v); }
+    }
+    w32(0); by.push(...extra);
+  };
+  by.push(0x4D, 0x4D); w16(42); w32(8);
+  write(i0, 8); write(ex, 8 + size(i0));
+  const head = [0xFF, 0xE1, 0, 0, 0x45, 0x78, 0x69, 0x66, 0, 0], len = by.length + 8;
+  head[2] = len >> 8; head[3] = len & 255;
+  return new Uint8Array([...head, ...by]);
+}
+
 // --- salvataggio -----------------------------------------------------------
 $('save').onclick = async () => {
   const c = document.createElement('canvas'); c.width = W; c.height = H;
   c.getContext('2d').putImageData(out, 0, 0);
-  const blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.95));
+  let blob = await new Promise(ok => c.toBlob(ok, 'image/jpeg', 0.95));
+  // il JPEG del canvas non ha metadati: si aggiunge solo la data originale (niente GPS)
+  if (exifInfo) blob = new Blob([blob.slice(0, 2), exifSegment(exifInfo), blob.slice(2)], { type: 'image/jpeg' });
   const file = new File([blob], fileName + '_mosaico.jpg', { type: 'image/jpeg' });
   if (navigator.canShare && navigator.canShare({ files: [file] })) {
     try { await navigator.share({ files: [file] }); return; } catch (err) { if (err.name === 'AbortError') return; }
