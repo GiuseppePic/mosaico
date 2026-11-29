@@ -617,8 +617,47 @@ async function detectFaces(progress) {
   // Nei ritratti i riquadri piccoli scambiano per volti orecchie, spalle e vestiti di chi è in primo piano:
   // scarta un volto incerto (< 0,6) e molto più piccolo (< 70%) di uno sicuro (≥ 0,8), se sta attorno alla sua testa.
   const strong = keep.filter(g => g.s >= 0.8);
-  return keep.filter(f => !strong.some(g => f !== g && f.s < 0.6 && f.w < g.w * 0.7 &&
+  const cand = keep.filter(f => !strong.some(g => f !== g && f.s < 0.6 && f.w < g.w * 0.7 &&
     ((f.x + f.w / 2 - (g.x + g.w / 2)) / (g.w * 1.05)) ** 2 + ((f.y + f.h / 2 - (g.y + g.h * 0.4)) / (g.h * 1.3)) ** 2 < 1));
+  return VERIFY ? verifyFaces(det, cand) : cand;
+}
+// Secondo controllo (30/11/2026): i riquadri piccoli che servono per le folle producono anche falsi volti.
+// Ogni candidato non sicurissimo si rianalizza in un ritaglio dove il volto occupa ~1/3 del lato (la misura
+// in cui il modello è più affidabile) e deve essere riconfermato con punteggio alto e occhi/naso/bocca disposti
+// come in un volto.
+let VERIFY = true;
+const VERIFY_SCORE = 0.6;
+function plausible(kp, bw, bh) {   // punti in pixel: occhio dx, occhio sx, naso, bocca, orecchio dx, orecchio sx
+  if (!kp || kp.length < 4) return true;
+  const [re, le, no, mo] = kp, ed = Math.hypot(le.x - re.x, le.y - re.y), ey = (re.y + le.y) / 2;
+  if (ed < bw * 0.2 || ed > bw * 0.75) return false;                  // distanza tra gli occhi
+  if (Math.abs(le.y - re.y) > ed * 0.6) return false;                 // occhi quasi alla stessa altezza
+  if (!(mo.y > ey + bh * 0.15)) return false;                         // bocca sotto gli occhi
+  if (!(no.y > ey - bh * 0.05 && no.y < mo.y + bh * 0.05)) return false;   // naso tra occhi e bocca
+  return true;
+}
+async function verifyFaces(det, cand) {
+  const out = [], cv = document.createElement('canvas'), cx = cv.getContext('2d', { willReadFrequently: true });
+  cv.width = cv.height = 256;
+  for (const f of cand) {
+    if (f.s >= 0.8) { out.push(f); continue; }   // sicuro: nessun falso positivo trovato sopra 0,6 nelle prove
+    // volto tagliato dal bordo della foto: il ritaglio di verifica lo vedrebbe a metà, si accetta se non troppo incerto
+    const edge = f.x < f.w * 0.5 || f.y < f.h * 0.5 || f.x + f.w > W - f.w * 0.5 || f.y + f.h > H - f.h * 0.5;
+    if (edge && f.s >= 0.5) { out.push(f); continue; }
+    const side = Math.max(f.w, f.h) * 3, x0 = f.x + f.w / 2 - side / 2, y0 = f.y + f.h / 2 - side / 2, k = 256 / side;
+    cx.fillStyle = '#808080'; cx.fillRect(0, 0, 256, 256);   // fuori dalla foto: grigio neutro
+    cx.drawImage(srcCanvas, x0, y0, side, side, 0, 0, 256, 256);
+    let ok = false;
+    for (const d of det.detect(cv).detections) {
+      const b = d.boundingBox, s = d.categories[0]?.score ?? 0;
+      const dcx = (b.originX + b.width / 2) / k + x0, dcy = (b.originY + b.height / 2) / k + y0, dw = b.width / k;
+      const near = Math.abs(dcx - (f.x + f.w / 2)) < f.w * 0.5 && Math.abs(dcy - (f.y + f.h / 2)) < f.h * 0.5 && dw > f.w * 0.5 && dw < f.w * 2;
+      const kp = (d.keypoints || []).map(p => ({ x: p.x * 256, y: p.y * 256 }));
+      if (near && s >= VERIFY_SCORE && plausible(kp, b.width, b.height)) { ok = true; break; }
+    }
+    if (ok) out.push(f);
+  }
+  return out;
 }
 $('faces').onclick = async () => {
   if (!W) return;
