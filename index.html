@@ -50,7 +50,7 @@
 <body>
 <header>
   <label class="btn" for="file">Apri foto</label>
-  <input id="file" type="file" accept="image/*" multiple>
+  <input id="file" type="file" accept="image/*,video/*" multiple>
   <div class="row">
     <button id="undo" disabled>Annulla</button>
     <button id="del" disabled>Elimina</button>
@@ -58,7 +58,7 @@
   <button id="save" class="primary" disabled>Salva</button>
 </header>
 <div id="stage">
-  <div id="empty">Apri una o più foto, poi copri le zone da nascondere con «Trova volti» o disegnando una forma.</div>
+  <div id="empty">Apri una o più foto, oppure un video, poi copri le zone da nascondere con «Trova volti» o disegnando una forma.</div>
   <div id="wrap" hidden><canvas id="view"></canvas><canvas id="ui"></canvas></div>
 </div>
 <footer>
@@ -129,6 +129,13 @@ $('modes').onclick = e => {
 $('file').addEventListener('change', async e => {
   const files = [...e.target.files]; e.target.value = '';
   if (!files.length) return;
+  const vid = files.find(f => f.type.startsWith('video/') || /\.(mp4|mov|m4v|webm|mkv)$/i.test(f.name));
+  if (vid) {   // la sezione video si scarica solo ora
+    $('hint').textContent = 'Apro la sezione video…';
+    try { (await import('./video.js')).openVideo(vid); }
+    catch (err) { console.error(err); $('hint').textContent = 'Sezione video non disponibile: serve la connessione la prima volta.'; }
+    return;
+  }
   queue = files; qi = 0; done = [];
   await loadPhoto(queue[0]);
 });
