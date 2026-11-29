@@ -374,21 +374,27 @@ function getDetector() {
     const fs = await v.FilesetResolver.forVisionTasks(MP + '/wasm');
     return v.FaceDetector.createFromOptions(fs, {
       baseOptions: { modelAssetPath: FACE_MODEL, delegate: 'CPU' },
-      runningMode: 'IMAGE', minDetectionConfidence: 0.5 });
+      runningMode: 'IMAGE', minDetectionConfidence: 0.4 });
   })().catch(err => { detectorP = null; throw err; });
 }
 // Il modello vede bene volti grandi rispetto al riquadro: si analizza la foto intera
 // e poi riquadri sovrapposti più piccoli, così si trovano anche i volti delle foto di gruppo.
-async function detectFaces() {
+// Scale tarate su una foto di folla (28/11/2026): fino a 0,35 si perdevano i volti piccoli
+// sullo sfondo; 0,22 e 0,15 li trovano (57 → 93 volti) al prezzo di qualche falso positivo.
+const FACE_SCALES = [1, 0.6, 0.35, 0.22, 0.15];
+async function detectFaces(progress) {
   const det = await getDetector();
   const full = document.createElement('canvas'); full.width = W; full.height = H;
   full.getContext('2d').putImageData(src, 0, 0);
-  const tile = document.createElement('canvas'), tctx = tile.getContext('2d');
+  const tile = document.createElement('canvas'), tctx = tile.getContext('2d', { willReadFrequently: true });
   const m = Math.min(W, H), found = [];
-  for (const size of [Math.max(W, H), m * 0.6, m * 0.35]) {
-    const step = size / 2, tw = Math.min(size, W), th = Math.min(size, H);
-    const nx = Math.max(1, Math.ceil((W - tw) / step) + 1), ny = Math.max(1, Math.ceil((H - th) / step) + 1);
-    const k = Math.min(1, 640 / Math.max(tw, th));
+  const grids = FACE_SCALES.map(s => {
+    const size = s === 1 ? Math.max(W, H) : m * s, step = size / 2, tw = Math.min(size, W), th = Math.min(size, H);
+    return { step, tw, th, nx: Math.max(1, Math.ceil((W - tw) / step) + 1), ny: Math.max(1, Math.ceil((H - th) / step) + 1) };
+  });
+  const total = grids.reduce((n, g) => n + g.nx * g.ny, 0); let done = 0;
+  for (const { step, tw, th, nx, ny } of grids) {
+    const k = 256 / Math.max(tw, th);   // il modello lavora a 128 px: di più non serve
     tile.width = Math.round(tw * k); tile.height = Math.round(th * k);
     for (let iy = 0; iy < ny; iy++) for (let ix = 0; ix < nx; ix++) {
       const x0 = Math.min(ix * step, W - tw), y0 = Math.min(iy * step, H - th);
@@ -402,7 +408,7 @@ async function detectFaces() {
             (bx + bw > x0 + tw - e && x0 + tw < W) || (by + bh > y0 + th - e && y0 + th < H)) continue;
         found.push({ x: bx, y: by, w: bw, h: bh, s });
       }
-      await new Promise(r => setTimeout(r));   // lascia respirare l'interfaccia
+      if (++done % 12 === 0) { progress?.(done / total); await new Promise(r => setTimeout(r)); }   // lascia respirare l'interfaccia
     }
   }
   // elimina i doppioni tra scale e riquadri
@@ -412,28 +418,33 @@ async function detectFaces() {
     if (keep.some(g => {
       const ix = Math.max(0, Math.min(f.x + f.w, g.x + g.w) - Math.max(f.x, g.x));
       const iy = Math.max(0, Math.min(f.y + f.h, g.y + g.h) - Math.max(f.y, g.y));
-      return ix * iy / Math.min(f.w * f.h, g.w * g.h) > 0.4;
+      return ix * iy / Math.min(f.w * f.h, g.w * g.h) > 0.3;   // doppioni, ma anche orecchie/mani accanto a un volto
     })) continue;
     keep.push(f);
   }
-  return keep;
+  // Nei ritratti i riquadri piccoli scambiano per volti orecchie, spalle e vestiti di chi è in primo piano:
+  // scarta un volto incerto (< 0,6) e molto più piccolo (< 70%) di uno sicuro (≥ 0,8), se sta attorno alla sua testa.
+  const strong = keep.filter(g => g.s >= 0.8);
+  return keep.filter(f => !strong.some(g => f !== g && f.s < 0.6 && f.w < g.w * 0.7 &&
+    ((f.x + f.w / 2 - (g.x + g.w / 2)) / (g.w * 1.05)) ** 2 + ((f.y + f.h / 2 - (g.y + g.h * 0.4)) / (g.h * 1.3)) ** 2 < 1));
 }
 $('faces').onclick = async () => {
   if (!W) return;
   const btn = $('faces'); btn.disabled = true;
   $('hint').textContent = detectorP ? 'Cerco i volti…' : 'Preparo il riconoscimento volti (solo la prima volta)…';
   try {
-    const faces = await detectFaces();
+    const faces = await detectFaces(p => { $('hint').textContent = `Cerco i volti… ${Math.round(p * 100)}%`; });
     // l'ovale copre tutta la testa, non solo il riquadro del viso
-    const ovals = faces.map(f => ({ t: 'ellipse', cx: f.x + f.w / 2, cy: f.y + f.h * 0.4, rx: f.w * 0.7, ry: f.h * 0.86 }))
-      .sort((a, b) => b.rx * b.ry - a.rx * a.ry);
-    const add = [];
-    for (const el of ovals)   // scarta ciò che cade dentro una forma esistente o un ovale più grande (orecchie, mani…)
-      if (!shapes.some(s => hit(s, el.cx, el.cy)) &&
-          !add.some(g => ((el.cx - g.cx) / g.rx) ** 2 + ((el.cy - g.cy) / g.ry) ** 2 < 1)) add.push(el);
+    // al secondo tocco salta i volti già coperti: forma col centro dentro il riquadro del volto,
+    // oppure pennello/poligono che copre il centro del volto
+    const covered = f => shapes.some(s => s.pts
+      ? hit(s, f.x + f.w / 2, f.y + f.h / 2)
+      : s.cx > f.x && s.cx < f.x + f.w && s.cy > f.y - f.h * 0.3 && s.cy < f.y + f.h);
+    const add = faces.filter(f => !covered(f))
+      .map(f => ({ t: 'ellipse', cx: f.x + f.w / 2, cy: f.y + f.h * 0.4, rx: f.w * 0.7, ry: f.h * 0.86 }));
     if (add.length) { snapshot(); shapes.push(...add); sel = -1; render(); }
     $('hint').textContent = !faces.length ? 'Nessun volto trovato: disegna le forme a mano.'
-      : add.length ? `Aggiunti ${add.length} ovali. Controllali con «originale» e correggi quelli sbagliati.`
+      : add.length ? `Aggiunti ${add.length} ovali. Controlla con «originale»: tocca un ovale di troppo ed Elimina, aggiungi a mano quelli mancanti.`
       : 'I volti trovati sono già coperti.';
   } catch (err) {
     console.error(err);

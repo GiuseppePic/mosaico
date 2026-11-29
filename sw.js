@@ -1,5 +1,5 @@
 // Cache per l'uso offline; aumentare VERSIONE a ogni modifica dei file dell'app.
-const VERSIONE = 'mosaico-v3';
+const VERSIONE = 'mosaico-v4';
 const LIBRERIE = 'mosaico-lib-1';   // riconoscimento volti scaricato al primo uso
 const FILE = ['./', 'index.html', 'manifest.webmanifest', 'icon-180.png', 'icon-512.png'];
 self.addEventListener('install', e => e.waitUntil(caches.open(VERSIONE).then(c => c.addAll(FILE)).then(() => self.skipWaiting())));
