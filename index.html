@@ -740,7 +740,16 @@ $('save').onclick = async () => {
   } finally { btn.disabled = false; }
 };
 
-if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('sw.js');
+if ('serviceWorker' in navigator && location.protocol === 'https:') {
+  // controlla sempre se c'è una versione nuova; quando arriva, ricarica una volta da sola (se non si sta lavorando)
+  const hadController = !!navigator.serviceWorker.controller;
+  navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).then(r => r.update()).catch(() => {});
+  let reloaded = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloaded || W || $('vroot')) return;
+    reloaded = true; location.reload();
+  });
+}
 </script>
 </body>
 </html>
