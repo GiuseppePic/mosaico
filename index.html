@@ -626,7 +626,8 @@ async function detectFaces(progress) {
 // in cui il modello è più affidabile) e deve essere riconfermato con punteggio alto e occhi/naso/bocca disposti
 // come in un volto.
 let VERIFY = true;
-const VERIFY_SCORE = 0.6;
+// Tarata su Duomo e folla (30/11/2026): falsi volti al riesame 0–0,54, volti veri incerti 0,5–0,76.
+const VERIFY_SCORE = 0.65;
 function plausible(kp, bw, bh) {   // punti in pixel: occhio dx, occhio sx, naso, bocca, orecchio dx, orecchio sx
   if (!kp || kp.length < 4) return true;
   const [re, le, no, mo] = kp, ed = Math.hypot(le.x - re.x, le.y - re.y), ey = (re.y + le.y) / 2;
@@ -641,11 +642,9 @@ async function verifyFaces(det, cand) {
   cv.width = cv.height = 256;
   for (const f of cand) {
     if (f.s >= 0.8) { out.push(f); continue; }   // sicuro: nessun falso positivo trovato sopra 0,6 nelle prove
-    // volto tagliato dal bordo della foto: il ritaglio di verifica lo vedrebbe a metà, si accetta se non troppo incerto
-    const edge = f.x < f.w * 0.5 || f.y < f.h * 0.5 || f.x + f.w > W - f.w * 0.5 || f.y + f.h > H - f.h * 0.5;
-    if (edge && f.s >= 0.5) { out.push(f); continue; }
-    const side = Math.max(f.w, f.h) * 3, x0 = f.x + f.w / 2 - side / 2, y0 = f.y + f.h / 2 - side / 2, k = 256 / side;
-    cx.fillStyle = '#808080'; cx.fillRect(0, 0, 256, 256);   // fuori dalla foto: grigio neutro
+    // ritaglio 3× attorno al candidato, spostato dentro la foto se tocca un bordo (niente zone vuote)
+    const side = Math.min(Math.max(f.w, f.h) * 3, W, H), k = 256 / side;
+    const x0 = Math.max(0, Math.min(W - side, f.x + f.w / 2 - side / 2)), y0 = Math.max(0, Math.min(H - side, f.y + f.h / 2 - side / 2));
     cx.drawImage(srcCanvas, x0, y0, side, side, 0, 0, 256, 256);
     let ok = false;
     for (const d of det.detect(cv).detections) {
@@ -653,6 +652,7 @@ async function verifyFaces(det, cand) {
       const dcx = (b.originX + b.width / 2) / k + x0, dcy = (b.originY + b.height / 2) / k + y0, dw = b.width / k;
       const near = Math.abs(dcx - (f.x + f.w / 2)) < f.w * 0.5 && Math.abs(dcy - (f.y + f.h / 2)) < f.h * 0.5 && dw > f.w * 0.5 && dw < f.w * 2;
       const kp = (d.keypoints || []).map(p => ({ x: p.x * 256, y: p.y * 256 }));
+      if (near && plausible(kp, b.width, b.height)) f.v = Math.max(f.v || 0, s);   // per le prove
       if (near && s >= VERIFY_SCORE && plausible(kp, b.width, b.height)) { ok = true; break; }
     }
     if (ok) out.push(f);
