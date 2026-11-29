@@ -113,7 +113,7 @@ let queue = [], qi = 0, done = [];                    // più foto
 const HINTS = {
   ellipse: 'Trascina per creare l\'ovale · tocca per selezionarlo · maniglia blu: grandezza · maniglia bianca: rotazione',
   rect: 'Trascina per creare il rettangolo · tocca per selezionarlo · maniglia blu: grandezza · maniglia bianca: rotazione',
-  poly: 'Trascina per creare il poligono · tocca un lato per aggiungere un punto · tieni premuto un punto per toglierlo',
+  poly: 'Trascina per creare il poligono · trascina un «+» per aggiungere un punto · tieni premuto un punto per toglierlo',
   brush: 'Passa il dito sulla zona da coprire · tocca un tratto per selezionarlo',
 };
 function setHint() { $('hint').textContent = HINTS[mode] + (FINE ? ' · rotellina: zoom · tasto destro: sposta la foto' : ' · due dita: ingrandisci'); }
@@ -206,6 +206,9 @@ function handles(s) {   // [x, y, tipo]: 'size', 'rot' oppure indice del vertice
   }
   if (s.t === 'poly') return s.pts.map((p, i) => [p[0], p[1], i]);
   return [];
+}
+function midpoints(s) {
+  return s.pts.map((p, i) => { const q = s.pts[(i + 1) % s.pts.length]; return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2, i]; });
 }
 function translated(o, dx, dy) {
   const s = structuredClone(o);
@@ -357,6 +360,12 @@ function drawUI() {
     uctx.strokeStyle = on ? '#0a84ff' : 'rgba(255,255,255,.7)'; uctx.stroke(pathOf(s));
     if (!on) return;
     uctx.setLineDash([]);
+    if (s.t === 'poly') for (const [mx, my] of midpoints(s)) {   // «+» a metà lato: trascinalo per aggiungere un punto
+      uctx.beginPath(); uctx.arc(mx, my, 8 * k, 0, Math.PI * 2);
+      uctx.fillStyle = 'rgba(255,255,255,.9)'; uctx.fill();
+      uctx.beginPath(); uctx.moveTo(mx - 4 * k, my); uctx.lineTo(mx + 4 * k, my); uctx.moveTo(mx, my - 4 * k); uctx.lineTo(mx, my + 4 * k);
+      uctx.lineWidth = 2 * k; uctx.strokeStyle = '#0a84ff'; uctx.stroke();
+    }
     for (const [hx, hy, h] of handles(s)) {
       if (h === 'rot') {   // asta e maniglia bianca per ruotare
         const [tx, ty] = rotP(s, 0, -s.ry);
@@ -425,6 +434,8 @@ stage.addEventListener('pointerdown', e => {
           }, 600);
         return;
       }
+    if (s.t === 'poly') for (const [mx, my, i] of midpoints(s))   // «+» a metà lato: nuovo vertice
+      if (Math.hypot(x - mx, y - my) < tol) { snapshot(); s.pts.splice(i + 1, 0, [mx, my]); drag = { mode: 'handle', h: i + 1 }; render(); return; }
     if (s.t === 'poly')                                    // tocca un lato: nuovo vertice
       for (let i = 0; i < s.pts.length; i++) {
         const [d, px, py] = segDist(x, y, s.pts[i], s.pts[(i + 1) % s.pts.length]);
